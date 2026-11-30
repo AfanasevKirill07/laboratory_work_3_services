@@ -23,16 +23,23 @@
 
 Нужен **Python 3.10** или новее. Зависимости: `fastapi`, `pydantic`, `uvicorn`.
 
-Стартовый файл лежит в `src/starter.py`. В нём уже заданы конфиг, схемы, скелет репозитория и сервиса, зависимости и эндпоинты. Сначала разбейте его по слоям, затем допишите методы с `TODO` и `NotImplementedError`.
+Стартовый файл лежал в `src/starter.py`. Он разложен по слоям в пакет `src/helpdesk/`, все `TODO` и `NotImplementedError` закрыты.
 
-Запуск:
+Установка и запуск:
 
 ```bash
-pip install fastapi pydantic uvicorn
-uvicorn starter:app --app-dir src --reload
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn helpdesk.main:app --app-dir src --reload
 ```
 
-После разбиения по слоям запускайте модуль, в который перенесли `app`. Swagger UI: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+Тесты:
+
+```bash
+pytest
+```
+
+Swagger UI: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
 
 Перезапуск процесса очищает все тикеты. Это ожидаемо: хранилище в памяти.
 
@@ -188,3 +195,66 @@ uvicorn starter:app --app-dir src --reload
 - сортировку по умолчанию, если параметры не переданы;
 - значение по умолчанию и максимум для `page_size`;
 - какой код возвращается, если тикета нет, и какой — при запрещённом переходе статуса.
+
+## Реализация
+
+### Слои
+
+```
+src/
+├── helpdesk/
+│   ├── config.py        # Settings, get_settings() — размеры страницы
+│   ├── schemas.py       # контракт данных + docstring с описанием контракта
+│   ├── exceptions.py    # HelpDeskError, TicketNotFoundError, InvalidStatusTransitionError
+│   ├── repository.py    # TicketRepository: add/get/list_all/update/delete, только память
+│   ├── service.py       # TicketService, ALLOWED_TRANSITIONS, сортировка, пагинация
+│   ├── dependencies.py  # get_repository(), get_service()
+│   ├── handlers.py      # исключения -> 404 / 409 в одном месте
+│   ├── routers.py       # POST/GET/GET/{id}/PATCH/DELETE с tags, summary, response_model
+│   └── main.py          # create_app(), app = create_app() — точка входа
+└── tests/
+    ├── conftest.py      # TestClient с подменой get_repository
+    └── test_tickets.py  # сценарий из README по шагам + OpenAPI-метаданные
+```
+
+Кто про что знает:
+
+- **репозиторий** — только словарь `id -> Ticket` и `next_id()`; ни HTTP, ни
+  ответов API, ни правил статусов;
+- **сервис** — правила: `id`/`status`/`created_at` задаёт сервер, `page_size`
+  из `settings.default_page_size` и не больше `settings.max_page_size`,
+  порядок приоритетов `low < normal < high < urgent`, проверка
+  `ALLOWED_TRANSITIONS`;
+- **эндпоинты** — одна строка вызова сервиса; исключения не ловят;
+- **обработчики** — `TicketNotFoundError -> 404`, `InvalidStatusTransitionError
+  -> 409`, тело `{"detail": "..."}`.
+
+Цепочка зависимостей: `get_settings()` (кеш) → `get_repository()` (один
+репозиторий на процесс) → `get_service(repository, settings)` → эндпоинт.
+
+### Контракт
+
+Краткое описание контракта тикета — в module docstring файла
+[`src/helpdesk/schemas.py`](src/helpdesk/schemas.py): обязательные и
+серверные поля, значения `priority` и `status`, что меняет `PATCH`, полная
+таблица переходов, сортировка по умолчанию, размер и максимум `page_size`,
+коды `404`/`409`.
+
+### Проверка вручную
+
+```bash
+curl -X POST localhost:8000/tickets -H 'Content-Type: application/json' \
+  -d '{"title":"Не работает VPN","priority":"high","assignee":"ivanov"}'
+
+curl 'localhost:8000/tickets?sort_by=priority&order=asc'
+curl 'localhost:8000/tickets?page=2&page_size=2'
+
+curl -X PATCH localhost:8000/tickets/1 -H 'Content-Type: application/json' \
+  -d '{"status":"in_progress"}'                     # 200
+
+curl -X PATCH localhost:8000/tickets/1 -H 'Content-Type: application/json' \
+  -d '{"status":"closed"}'                          # 409 conflict
+
+curl -X DELETE localhost:8000/tickets/1 -i          # 204
+curl localhost:8000/tickets/1 -i                    # 404
+```
